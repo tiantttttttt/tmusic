@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+
+# 本地状态与缓存（含网易云 Cookie、播放日志）
+data/state.db
+data/state.db-*
+cache/
+services/music-api/cookie/
+
+# 构建产物
+apps/pwa/dist/
+apps/hub/dist/
+packages/*/dist/

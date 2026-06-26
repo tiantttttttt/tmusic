@@ -1,0 +1,17 @@
+{
+  "name": "tmusic",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter hub --filter pwa dev",
+    "dev:hub": "pnpm --filter hub dev",
+    "dev:pwa": "pnpm --filter pwa dev",
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "test:p0": "pnpm --filter track-pool --filter llm-adapter --filter music-provider --filter hub test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "packageManager": "pnpm@9.15.0"
+}

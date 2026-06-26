@@ -1,0 +1,9 @@
+# Claudio 本地依赖：网易云 API（仅 Hub 内网访问，不暴露公网）
+services:
+  music-api:
+    image: binaryify/netease_cloud_music_api:latest
+    ports:
+      - '3001:3000'
+    volumes:
+      - ./services/music-api/cookie:/app/data
+    restart: unless-stopped
