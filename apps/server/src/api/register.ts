@@ -59,6 +59,33 @@ export function registerRoutes(app: FastifyInstance, ctx: HubContext): void {
     return { ...snap, neteaseLogin };
   });
 
+  app.get('/api/netease/status', async () => {
+    const login = await ctx.music.getLoginStatus();
+    setPref(ctx.db, 'netease_login', login === 'ok' ? 'ok' : 'expired');
+    const pool = getPoolStats(ctx.db);
+    return {
+      login,
+      trackPool: { total: pool.total, available: pool.available },
+      lastSync: getPref(ctx.db, 'last_pool_sync'),
+      hasCookie: Boolean(getPref(ctx.db, 'netease_cookie') || ctx.config.neteaseCookie),
+    };
+  });
+
+  app.post('/api/netease/session', async (request, reply) => {
+    const body = request.body as { cookie?: string };
+    const cookie = body.cookie?.trim();
+    if (!cookie) {
+      return reply.code(400).send({ error: 'cookie required' });
+    }
+    setPref(ctx.db, 'netease_cookie', cookie);
+    const login = await ctx.music.getLoginStatus();
+    setPref(ctx.db, 'netease_login', login === 'ok' ? 'ok' : 'expired');
+    if (login !== 'ok') {
+      return reply.code(401).send({ error: 'invalid cookie', neteaseLogin: login });
+    }
+    return { ok: true, neteaseLogin: 'ok' };
+  });
+
   app.post('/api/next', async () => ctx.coordinator.handle({ type: 'NEXT' }));
 
   app.post('/api/chat', async (request, reply) => {

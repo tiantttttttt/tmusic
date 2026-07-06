@@ -1,5 +1,5 @@
 {
-  "name": "hub",
+  "name": "server",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -10,10 +10,11 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@claudio/shared": "workspace:*",
-    "@claudio/music-provider": "workspace:*",
-    "@claudio/track-pool": "workspace:*",
     "@claudio/llm-adapter": "workspace:*",
+    "@claudio/music-provider": "workspace:*",
+    "@claudio/shared": "workspace:*",
+    "@claudio/track-pool": "workspace:*",
+    "@fastify/cors": "^11.2.0",
     "@fastify/static": "^8.0.4",
     "@fastify/websocket": "^11.0.2",
     "better-sqlite3": "^11.7.0",

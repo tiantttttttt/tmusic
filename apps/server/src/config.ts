@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 const hubRoot = dirname(fileURLToPath(import.meta.url));
-const projectRoot = resolve(hubRoot, '../..');
+const projectRoot = resolve(hubRoot, '../../..');
 
 loadEnv({ path: join(projectRoot, '.env') });
 
@@ -17,13 +17,22 @@ export interface AppConfig {
   dataDir: string;
   dbPath: string;
   musicApiBase: string;
+  neteaseCookie: string;
+  corsOrigins: string[];
   defaultPlaylistIds: string[];
   llm: {
     mode: 'api' | 'cli';
+    backend: 'chat' | 'cursor';
     provider: string;
     model: string;
     apiKey: string;
     baseUrl: string;
+    cursor: {
+      apiKey: string;
+      model: string;
+      timeoutMs: number;
+      fallbackToChat: boolean;
+    };
   };
   isProduction: boolean;
 }
@@ -51,6 +60,21 @@ function ensureLocalToken(projectRoot: string): string {
   return token;
 }
 
+/** Tauri 桌宠窗口的 origin 与本地开发 dev server 固定白名单；可用 CORS_ORIGINS 追加逗号分隔的自定义源 */
+const DEFAULT_CORS_ORIGINS = [
+  'tauri://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+];
+
+function resolveCorsOrigins(extra: string | undefined): string[] {
+  const custom = (extra ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return [...DEFAULT_CORS_ORIGINS, ...custom];
+}
+
 export function loadConfig(): AppConfig {
   const dataDir = resolve(projectRoot, process.env.DATA_DIR ?? './data');
   return {
@@ -60,16 +84,25 @@ export function loadConfig(): AppConfig {
     dataDir,
     dbPath: resolve(projectRoot, process.env.DB_PATH ?? './data/state.db'),
     musicApiBase: process.env.MUSIC_API_BASE ?? 'http://127.0.0.1:3001',
+    neteaseCookie: process.env.NETEASE_COOKIE?.trim() ?? '',
+    corsOrigins: resolveCorsOrigins(process.env.CORS_ORIGINS),
     defaultPlaylistIds: (process.env.DEFAULT_PLAYLIST_IDS ?? '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
     llm: {
       mode: (process.env.LLM_MODE as 'api' | 'cli') ?? 'api',
+      backend: (process.env.LLM_BACKEND as 'chat' | 'cursor') ?? 'chat',
       provider: process.env.LLM_PROVIDER ?? 'deepseek',
       model: process.env.LLM_MODEL ?? 'deepseek-chat',
       apiKey: process.env.LLM_API_KEY ?? '',
       baseUrl: process.env.LLM_BASE_URL ?? 'https://api.deepseek.com/v1',
+      cursor: {
+        apiKey: process.env.CURSOR_API_KEY ?? process.env.LLM_API_KEY ?? '',
+        model: process.env.CURSOR_MODEL ?? 'composer-2.5',
+        timeoutMs: Number(process.env.CURSOR_TIMEOUT_MS ?? 90_000),
+        fallbackToChat: process.env.CURSOR_FALLBACK_CHAT !== 'false',
+      },
     },
     isProduction: process.env.NODE_ENV === 'production',
   };

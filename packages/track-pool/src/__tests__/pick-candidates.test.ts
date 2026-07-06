@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { upsertTracks, pickCandidates } from '../index.js';
 
 const migrationSql = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), '../../../../apps/hub/migrations/001_init.sql'),
+  join(dirname(fileURLToPath(import.meta.url)), '../../../../apps/server/migrations/001_init.sql'),
   'utf-8',
 );
 

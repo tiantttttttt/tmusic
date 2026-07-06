@@ -80,8 +80,24 @@ export class PlaybackCoordinator {
   }
 
   private handleNext(markSkipped: boolean) {
+    return this.bootstrapNext(markSkipped);
+  }
+
+  /** 队列为空时从 track_pool 降级选曲，避免「暂无播放」 */
+  private async bootstrapNext(markSkipped: boolean) {
     const prev = this.queue.getSnapshot().currentTrack;
-    const snap = this.queue.next();
+    let snap = this.queue.next();
+
+    if (!snap.currentTrack) {
+      const tracks = fallbackSelect(this.db, this.config);
+      for (const track of tracks) {
+        const { url } = await this.music.getPlayUrl(track.id);
+        if (!url) continue;
+        this.queue.enqueueTracks([track]);
+      }
+      snap = this.queue.ensurePlaying();
+    }
+
     if (markSkipped && prev) {
       markLastPlaySkipped(this.db, prev.id);
     }
