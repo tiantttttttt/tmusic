@@ -7,14 +7,14 @@ import { getLoginStatus } from './netease/login-status.js';
 
 /** 工厂：从 env MUSIC_API_BASE 创建网易云 Provider */
 export function createNeteaseProvider(config: MusicProviderConfig): MusicProvider {
-  const client = new NeteaseClient(config.baseUrl);
+  const client = new NeteaseClient(config.baseUrl, config.getCookie);
 
   return {
     search: (keyword, limit) => searchTracks(client, keyword, limit),
     getPlaylist: (id) => getPlaylist(client, id),
     getUserPlaylists: () => getUserPlaylists(client),
     getPlayUrl: (trackId, quality) => getPlayUrl(client, trackId, quality),
-    getLyric: async () => '', // Phase 1 歌词可后补
+    getLyric: async () => '',
     getLoginStatus: () => getLoginStatus(client),
   };
 }

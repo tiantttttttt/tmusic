@@ -5,6 +5,7 @@ import type { AudioQuality, PlayUrl, Playlist, PlaylistMeta, Track } from '@clau
  */
 export interface MusicProviderConfig {
   baseUrl: string;
+  getCookie?: () => string | undefined;
 }
 
 export interface MusicProvider {
