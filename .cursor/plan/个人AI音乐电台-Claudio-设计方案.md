@@ -1,6 +1,6 @@
 # 个人 AI 音乐电台（Claudio）设计方案
 
-> 文档版本：2026-05-29（合并方案审查 + 实现审查结论）
+> 文档版本：2026-05-29（合并方案审查 + 实现审查 + **双 Backend LLM：OpenAI Chat API + Cursor 对话式 Agent API**）
 > 项目路径：`tmusic/`
 > 架构参考：Claudio 施工图 + [OpenHuman](https://github.com/tinyhumansai/openhuman)
 
@@ -112,9 +112,23 @@ Phase 2+ 可选：评估[官方开放平台](https://developer.music.163.com/st/
 
 ---
 
-## 四、AI 大脑：国产优先 + Codex，CLI + API 双模式
+## 四、AI 大脑：双 Backend（OpenAI Chat API + Cursor 对话式 Agent API）+ Codex CLI
 
-对上层暴露：`llm.complete(context) -> ClaudioOutput`
+对上层暴露：`llm.complete(context) -> ClaudioOutput`（**Hub 不感知底层走哪条 API**）
+
+| Backend | 对外 API 形态 | 调用方式 | 典型场景 | 延迟 |
+|---------|---------------|----------|----------|------|
+| **`chat`** | OpenAI 兼容 `POST /chat/completions` | `messages[]` → `choices[0].message.content` | 实时 `/api/chat`、playback、router | 低（1～5s） |
+| **`cursor`** | Cursor **对话式 Agent API**（SDK 或 REST `/v1/agents`） | `prompt.text` / `agent.send()` → `run.result` | scheduler、编排、用户显式切换的 chat | 较高（5～60s+） |
+| **`cli`**（Phase 3+） | Codex 子进程 stdout | `LLM_CLI_BIN=codex` | dev 复杂任务 | 不定 |
+
+> **术语澄清（避免误解）**
+>
+> - **两种都是 API**，都可编程接入 Claudio；差异在 **HTTP/SDK 形态**，不是「能不能用」。
+> - **`chat`**：第三方 OpenAI 兼容服务（DeepSeek / 豆包 / MiMo 等）。
+> - **`cursor`**：Cursor 官方 [Cloud Agents API](https://cursor.com/cn/docs/cloud-agent/api/endpoints) / [@cursor/sdk](https://cursor.com/cn/docs/sdk/typescript)——**prompt 进、文本 result 出**，多轮用 `runs` / `Agent.resume()`，语义上就是对话 API；底层 Agent 运行时**可能**多步推理或调工具，但**不限于改代码**（可配 MCP/自定义工具做选曲编排）。
+> - Cursor **未在公开文档中提供** `api.cursor.com/v1/chat/completions` 给第三方直接调用；若未来有，可复用 `openai-compatible.ts` 作为第三 backend。
+> - **默认策略**：实时 DJ 走 `chat`（低延迟、`response_format: json_object`）；`cursor` 用于 scheduler / 编排 / Settings 显式切换——属**工程默认**，非能力限制。
 
 ### 4.1 结构化输出契约
 
@@ -134,23 +148,96 @@ Phase 2+ 可选：评估[官方开放平台](https://developer.music.163.com/st/
 > Hub 侧用 Zod 校验 `id ∈ 候选子集`，越界/解析失败 → 走 4.5 降级兜底（从子集规则选曲）。
 > 「探索新歌」场景例外：LLM 可输出 `{ "search": "title artist" }`，由 Hub 调 `search` 解析成真实 id 并入池。
 
-### 4.2 模型接入
+### 4.2 模型接入（双 Backend 兼容）
+
+#### 4.2.0 两种 API 对照（集成时必读）
+
+| 维度 | `chat` backend | `cursor` backend |
+|------|----------------|------------------|
+| 官方端点示例 | `https://api.deepseek.com/v1/chat/completions` | `https://api.cursor.com/v1/agents` + `/runs`；或 `@cursor/sdk` |
+| 输入 | `messages: [{role, content}]` | `prompt: { text }` 或 `agent.send(string)` |
+| 输出 | `choices[0].message.content` | `run.result` / SSE `assistant` 事件 |
+| 多轮 | Hub `messages` 表 + 每次组 context | `cursor.agent_id` + `Agent.resume` / `POST .../runs` |
+| 结构化 JSON | `response_format: { type: 'json_object' }` | prompt 约束 + `extract-json` + 同一 Zod 链 |
+| 工具/MCP | 无（单次补全） | 可选；DJ 热路径默认 `CURSOR_BLOCK_TOOLS=true` |
+| 计费 | 各 provider 单价 | Cursor 用量池（与 IDE/Agent 同源） |
+
+**Claudio 适配原则**：两条路径在 `llm-adapter` 汇合为同一 `complete()` → `ClaudioOutput`；**不是二选一**，由 `LLM_BACKEND` / scene 路由选择。
+
+#### 4.2.1 Chat Backend（OpenAI 兼容，Phase 1 默认）
 
 | Provider | 接入方式 | 备注 |
 |----------|----------|------|
-| **DeepSeek** | OpenAI 兼容 API | Scheduler 默认 |
+| **DeepSeek** | OpenAI 兼容 API | 实时 chat / playback 默认 |
 | **豆包** | 火山引擎 Ark API | 需 endpoint_id |
 | **MiMo** | 小米开放平台 | [文档](https://www.mimo-v2.com/zh/docs) |
-| **Codex** | CLI + API Key | 复杂编排，非默认 |
+
+#### 4.2.2 Cursor Backend（对话式 Agent API，Phase 3）
+
+**定位**：Cursor 对外提供的可编程 **对话 API**（非 IDE 专属、非仅改代码）。典型调用：
+
+```bash
+# REST：创建 Agent + 首次 run（可无 repos）
+curl -u "$CURSOR_API_KEY:" https://api.cursor.com/v1/agents \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":{"text":"..."},"model":{"id":"composer-2.5"}}'
+
+# 后续多轮
+curl -u "$CURSOR_API_KEY:" https://api.cursor.com/v1/agents/{id}/runs \
+  -d '{"prompt":{"text":"..."}}'
+```
+
+```typescript
+// SDK：与 REST 等价，本地或云端 runtime
+const agent = await Agent.create({ apiKey, model: { id: "composer-2.5" }, local: { cwd } });
+const run = await agent.send(buildCursorPrompt(messages));
+const raw = (await run.wait()).result;
+```
+
+| 传输 | 包 / 端点 | 备注 |
+|------|-----------|------|
+| **SDK** | `@cursor/sdk` — `Agent.create` / `send` / `resume` | Hub 首选；需 Node ≥ 22.13 |
+| **REST** | `POST /v1/agents`、`/runs`、`/runs/{id}/stream` | 无 SDK 或 CI/Cloud 场景 |
+| **CLI**（可选） | `agent -p "..."` headless | 与设计 Step 18 Codex CLI **不同**；一般不放入 Hub 热路径 |
+
+| 模型示例 | 来源 | 备注 |
+|----------|------|------|
+| `composer-2.5` | `GET /v1/models` | 启动时动态发现，勿硬编码 |
+| `claude-4.6-sonnet-thinking` 等 | 同上 | 按账户权限 |
+
+认证：`CURSOR_API_KEY`（[Dashboard → API Keys](https://cursor.com/dashboard/api) 或服务账户）。文档：[API 概览](https://cursor.com/docs/api.md)、[TypeScript SDK](https://cursor.com/cn/docs/sdk/typescript)、[Cloud Agents API](https://cursor.com/cn/docs/cloud-agent/api/endpoints)。
+
+#### 4.2.3 Codex CLI（独立路径，Step 18）
+
+| Provider | 接入方式 | 备注 |
+|----------|----------|------|
+| **Codex** | `LLM_MODE=cli` + `child_process` | 复杂编排；Scheduler **禁止** CLI |
 
 ```env
-LLM_MODE=api
+# --- 全局 ---
+LLM_BACKEND=chat                 # chat | cursor（cli 见 LLM_MODE）
+LLM_MODE=api                     # api | cli
+
+# --- chat 路径 ---
 LLM_PROVIDER=deepseek
-LLM_MODEL=...
-LLM_API_KEY=...
+LLM_MODEL=deepseek-chat
+LLM_API_KEY=
+LLM_BASE_URL=https://api.deepseek.com/v1
+
+# --- cursor 路径 ---
+CURSOR_API_KEY=
+CURSOR_MODEL=composer-2.5
+CURSOR_RUNTIME=local             # local | cloud
+CURSOR_TRANSPORT=sdk             # sdk | rest
+CURSOR_TIMEOUT_MS=90000
+CURSOR_BLOCK_TOOLS=true          # 热路径禁止 shell/edit
+
+# --- cli 路径（Step 18）---
 LLM_CLI_BIN=codex
 DEFAULT_LLM_PROVIDER=deepseek
 ```
+
+**SQLite `prefs`（cursor 会话）**：`cursor.agent_id` 存 Local（`agent-*`）或 Cloud（`bc-*`）Agent ID，多轮通过 `Agent.resume()` 续聊。
 
 ### 4.3 Context 七段组装
 
@@ -220,9 +307,130 @@ flowchart LR
 | 触发 | 兜底动作 |
 |------|----------|
 | LLM 超时 / 非法 JSON（重试 1 次仍失败） | 规则从候选子集随机/按 mood 选曲，电台不哑 |
+| **`cursor` backend 失败/超时**（可配置） | 自动 fallback 到 **`chat` backend** 再试 1 次 → 仍失败走规则 |
 | `play[].id` 越界（不在子集） | 丢弃该项，从子集补位 |
 | 选中曲目 `song/url` 失败/不可播 | 自动跳过 + 池内补一首 |
 | 候选子集为空（池未建/全不可播） | 回退到 `playlists.json` 快照随机 |
+
+---
+
+### 4.6 双 Backend LLM 架构（OpenAI Chat + Cursor 对话 API 并存）
+
+```mermaid
+flowchart TB
+  subgraph Hub["apps/hub"]
+    Coord[playback-coordinator]
+    Runner[llm/runner.ts]
+  end
+
+  subgraph Adapter["packages/llm-adapter"]
+    Router[complete.ts]
+    Chat["chat: openai-compatible"]
+    CursorSDK["cursor: @cursor/sdk"]
+    CursorREST["cursor: REST /v1/agents"]
+    Parse[validate-output.ts]
+  end
+
+  Coord --> Runner
+  Runner --> Router
+  Router -->|LLM_BACKEND=chat| Chat
+  Router -->|LLM_BACKEND=cursor| CursorSDK
+  Router -->|CURSOR_TRANSPORT=rest| CursorREST
+  Chat --> Parse
+  CursorSDK --> Parse
+  CursorREST --> Parse
+```
+
+**统一契约（两种 API 在 adapter 层对齐）：**
+
+```typescript
+complete(config, messages) → { raw, promptTokens, completionTokens, backend, runId?, agentId? }
+parseClaudioOutput(raw) → ClaudioOutput
+validatePlayIds(parsed, candidateIds)
+```
+
+**Cursor 路径（对话式 API，非 OpenAI chat/completions）：**
+
+1. `assembleRaw()` 产出 `ChatMessage[]`（与 chat **相同 context 组装**）
+2. `buildCursorPrompt(messages)` → Agent 的 `prompt.text`（含 JSON 约束、候选池 block）
+3. `Agent.create` / `Agent.resume`（local 默认；cloud 可无 `repos`）
+4. `agent.send(prompt)` → `run.wait()` → **`result` 字符串**（等价于 chat 的 assistant content）
+5. `extractJson(result)` → 与 chat 共用 Zod + 白名单校验
+
+**场景路由默认（Step 17）—— 可 prefs 覆盖，非硬限制：**
+
+| scene | 默认 backend | 说明 |
+|-------|--------------|------|
+| `chat` | `chat` | 低延迟；用户可在 Settings 改为 `cursor` |
+| `playback` | `chat` | 同上 |
+| `scheduler` | `cursor` | 可接受较高延迟；亦可用 `chat` |
+| `dev` | `cursor` | 可接 MCP/自定义工具（如 `search_tracks`） |
+
+优先级：`prefs.llm.scene.{scene}` > `prefs.llm.backend` > 环境变量 > 默认 `chat`。
+
+**工程取舍（非「不能用 cursor」）：**
+
+| 考量 | 倾向 chat | 倾向 cursor |
+|------|-----------|-------------|
+| 延迟 | ✅ | |
+| `json_object` 原生 | ✅ | |
+| Cursor 模型 / 用量池 | | ✅ |
+| MCP / 自定义工具编排 | | ✅ |
+| 多轮 Agent 会话 | | ✅（`agent_id` 持久化） |
+
+**包结构（Phase 3 目标）：**
+
+```
+packages/llm-adapter/src/
+├── types.ts
+├── complete.ts                    # 按 LLM_BACKEND 路由
+├── normalize-messages.ts
+├── validate-output.ts
+├── router/resolve-config.ts
+└── providers/
+    ├── chat/openai-compatible.ts  # 自 deepseek.ts 泛化
+    └── cursor/
+        ├── prompt-from-messages.ts
+        ├── extract-json.ts
+        ├── session-store.ts       # Hub 注入 SQLite prefs
+        ├── sdk-provider.ts
+        └── rest-provider.ts
+```
+
+**热路径约束（可选，`CURSOR_BLOCK_TOOLS=true`）：**
+
+- 当 scene 走 cursor 且需纯文本 JSON 时：sandbox + `.cursor/hooks.json` 拒绝 Shell/Edit/Write
+- 编排场景可关闭 block，启用 MCP/自定义工具
+
+**用量埋点（`usage_log` 扩展）：**
+
+- 新增列：`backend`（`chat`|`cursor`）、`run_id`、`agent_id`
+- chat：沿用 `prompt_tokens` / `completion_tokens`
+- cursor：从 `turn-ended.usage` 或 `GET /v1/agents/{id}/usage` 写入
+
+**Settings API（Step 16）：**
+
+- `GET/PUT /api/settings/llm`：切换 backend、model；切 cursor 时可清空 `agent_id` 重建会话
+- `GET /api/usage`：按 backend + provider 聚合
+
+**风险与对策：**
+
+| 风险 | 对策 |
+|------|------|
+| 混淆两种 API 形态 | 文档与代码统一命名：`chat`=OpenAI completions，`cursor`=Agent prompt/result（§4.2.0） |
+| Agent 误调工具 | sandbox + hooks；纯 JSON 场景 `CURSOR_BLOCK_TOOLS` |
+| JSON 不稳定 | 强约束 prompt + `extract-json` + 重试 + chat fallback |
+| 延迟高 | **默认** chat；scheduler 默认 cursor；用户可 override |
+| Node 22.13 | cursor SDK 为 optional peer；REST 不依赖 SDK |
+| `agent_busy` | 单 Agent 串行；或 chat fallback |
+| 成本 | scene 路由 + usage 面板 + scheduler 限频 |
+
+**实施 PR 切分：**
+
+1. PR1：`llm-adapter` 抽象 + openai-compatible 迁移（无行为变化）
+2. PR2：Cursor SDK local + session store + hooks
+3. PR3：REST fallback + cursor→chat 降级链
+4. PR4：Settings API + PWA + scene 路由
 
 ---
 
@@ -250,7 +458,7 @@ tmusic/
 |------|------|
 | `router.js` | 音乐命令 vs 自然语言 |
 | `context.js` + `context-compress.js` | Prompt 组装与压缩 |
-| `llm-adapter.js` + `llm-router.js` | 多模型 CLI/API |
+| `llm-adapter.js` + `llm-router.js` | 双 Backend（chat + cursor）+ 多模型 + scene 路由 |
 | `scheduler.js` + `sync-worker.js` | 定时节目 + 每日建池 + 20min 增量同步 |
 | `pool.js` | 候选歌曲池 upsert / 可播性标记 / 粗筛 |
 | `tts.js` | Fish Audio + 本地缓存 |
@@ -322,7 +530,7 @@ Docker Compose：`hub:3000` + `music-api:3001`；开发三进程 `pnpm dev`（**
 | 后端 | Node 20 + Fastify + better-sqlite3 |
 | 前端 | Vue 3 PWA |
 | 音乐 | NeteaseCloudMusicApi Docker |
-| LLM | DeepSeek / 豆包 / MiMo + Codex |
+| LLM | **chat**：DeepSeek / 豆包 / MiMo（OpenAI 兼容）+ **cursor**：Cursor 对话式 Agent API（SDK/REST）+ Codex CLI |
 | TTS | Fish Audio |
 
 ---
@@ -349,7 +557,7 @@ Docker Compose：`hub:3000` + `music-api:3001`；开发三进程 `pnpm dev`（**
 
 ### Phase 3 — 更聪明
 
-- 飞书 + sync-worker + llm-router + Codex + UPnP + 可选 agentmemory
+- 飞书 + sync-worker + **双 Backend llm-adapter（chat + cursor）** + llm-router + Codex CLI + UPnP + 可选 agentmemory
 
 ---
 
@@ -357,7 +565,8 @@ Docker Compose：`hub:3000` + `music-api:3001`；开发三进程 `pnpm dev`（**
 
 - 网易云：**方案 B**，`:3001` 内网
 - 前端：**Vue 3**，与 Hub **代码分离**
-- AI：**DeepSeek / 豆包 / MiMo** + **Codex** CLI/API
+- AI：**chat**（DeepSeek / 豆包 / MiMo，OpenAI 兼容 API）+ **cursor**（Cursor 对话式 Agent API：SDK/REST）+ **Codex CLI**
+- **LLM 双 Backend**：两种 API 并存；默认实时走 chat、scheduler 走 cursor；**均可通过 Settings 切换**；失败 cursor→chat→规则（4.5 / 4.6）
 - **选曲防幻觉**：每日建 `track_pool` → 注入 **15～25 首** → LLM 池内精选 + id 校验 + 降级（4.4 / 4.5）
 - **Phase 1 边界**：单端可听；WS/多端从 Step 12；第五节结构优先于第十八节
 - **播放审计**：`play_log` 仅在确认播放时写入（附录 B.8 / D.2）
@@ -408,7 +617,7 @@ Docker Compose：`hub:3000` + `music-api:3001`；开发三进程 `pnpm dev`（**
 1. 必做 `context-compress`（否则 LLM 可能 3～5 倍）
 2. TTS 对相同 `say` 做 hash 缓存
 3. 路由/简单命令不走大模型
-4. Scheduler 默认 DeepSeek，Codex 仅复杂任务
+4. 实时 chat 默认 **chat backend**；Scheduler 可走 **cursor backend**（仍禁止 Codex CLI）
 
 ---
 
@@ -447,7 +656,7 @@ flowchart LR
 |------|------|------|
 | **Phase 1** | 打开页面 → 聊天选曲 → 能播放（**单端**，无 WS） | Step 0～10 |
 | **Phase 2** | 口播 + 定时节目 + 实时状态 | Step 11～15 |
-| **Phase 3** | 多模型 / 记忆树 / 外部日程 | Step 16～20 |
+| **Phase 3** | 双 Backend LLM（chat+cursor）/ 记忆树 / 外部日程 | Step 16～20 |
 
 ### 16.1 执行顺序一览表
 
@@ -459,7 +668,7 @@ flowchart LR
 | 3 | queue + router + stream | 1, 2 | 能切歌播放 |
 | 4 | **歌单同步 + 建 track_pool** | 1, 2 | 候选池有真实曲目 |
 | 5 | context（raw）+ 候选子集粗筛 | 2, 4 | 可组装含候选池的 prompt |
-| 6 | llm-adapter DeepSeek + id 校验 | 0 | 合法 JSON 且 id 属于池 |
+| 6 | llm-adapter chat（DeepSeek）+ id 校验 | 0 | 合法 JSON 且 id 属于池 |
 | 7 | POST /api/chat + 4.5 降级兜底 | 3, 5, 6 | AI 池内选曲入队 |
 | 8 | Vue PWA 壳 | 0 | `:5173` 页面 |
 | 9 | Player UI | 3, 7, 8 | **Phase 1 MVP** |
@@ -469,7 +678,7 @@ flowchart LR
 | 13 | scheduler | 6, 4 | 定时节目 |
 | 14 | memory-tree | 2, 13 | 日摘要 md |
 | 15 | sync-worker | 7, 14 | 背景同步 |
-| 16～20 | 多模型 / 飞书 / UPnP | 以上 | 完整版 |
+| 16～20 | 双 Backend LLM / 飞书 / UPnP | 以上 | 完整版 |
 
 ### 16.2 单人周节奏建议
 
@@ -589,7 +798,9 @@ flowchart LR
 
 ---
 
-#### Step 6 — LLM 适配层 + id 校验（先 DeepSeek）（第 4～5 天）
+#### Step 6 — LLM 适配层 + id 校验（先 DeepSeek / chat backend）（第 4～5 天）
+
+> Phase 3 Step 16 在此之上扩展 **cursor backend**（Cursor SDK/REST），不改变本步 chat 契约。
 
 **任务**
 
@@ -710,7 +921,7 @@ flowchart LR
 **任务**
 
 - cron：**每日建池 `0 4 * * *`**、晨间口播 `0 7 * * *` 等（可配置）
-- **Scheduler 仅走 LLM API**（禁止 Codex CLI，避免无头环境失败）
+- **Scheduler 走 LLM API**（`LLM_BACKEND=cursor` 或 `chat` 均可；**禁止 Codex CLI**，避免无头环境失败）
 - 触发链路与 chat 相同，`trigger=scheduler`
 - `GET /api/plan/today`
 - 注意：手机 PWA 无用户手势无法自动出声，自动开播需常驻设备或 UPnP 外放
@@ -752,31 +963,61 @@ flowchart LR
 
 ### Phase 3：更聪明（Step 16～20）
 
-#### Step 16 — 多模型 llm-adapter 插件 + 成本面板
+#### Step 16 — 双 Backend llm-adapter + 多模型 + 成本面板
 
-- [ ] 豆包 Ark、MiMo、Codex API
-- [ ] `GET/PUT /api/settings/llm`
-- [ ] `GET /api/usage`：聚合 `usage_log`，Settings/Profile 展示「本月已花 / 各 provider 用量」
+**Phase A — 适配层抽象（无行为变化）**
+
+- [ ] `packages/llm-adapter`：`types.ts` + `complete.ts` 按 `LLM_BACKEND` 路由
+- [ ] `deepseek.ts` → `providers/chat/openai-compatible.ts` 泛化
+- [ ] `runner.ts` 改调统一 `complete()`；现有测试全绿
+
+**Phase B — Cursor SDK Local**
+
+- [ ] 依赖 `@cursor/sdk`（Hub `engines` ≥ 22.13 或 optional peer）
+- [ ] `providers/cursor/`：`prompt-from-messages`、`extract-json`、`sdk-provider`
+- [ ] `apps/hub/src/llm/cursor-session-store.ts`：`prefs.cursor.agent_id`
+- [ ] `.cursor/hooks.json`：DJ 热路径 deny Shell/Edit/Write（`CURSOR_BLOCK_TOOLS`）
+- [ ] migration `002_llm_usage.sql`：`usage_log.backend`、`run_id`、`agent_id`
+
+**Phase C — Cursor REST fallback**
+
+- [ ] `rest-provider.ts`：`POST /v1/agents` → run → poll/stream
+- [ ] `CURSOR_TRANSPORT=sdk` 失败可切 `rest`
+
+**Phase D — Settings + 用量**
+
+- [ ] 豆包 Ark、MiMo provider（chat backend）
+- [ ] `GET/PUT /api/settings/llm`：切换 backend/model；重置 cursor 会话
+- [ ] `GET /api/usage`：按 backend + provider 聚合；PWA Settings 最小 UI
+
+**完成标准**
+
+- [ ] `LLM_BACKEND=chat` 与现网行为一致
+- [ ] `LLM_BACKEND=cursor` + 有效 `CURSOR_API_KEY` 可产出合法 `ClaudioOutput`
+- [ ] `usage_log` 区分 `backend=chat|cursor`
 
 #### Step 17 — llm-router 按场景路由
 
-- [ ] `scene.chat` / `scene.scheduler` / `scene.router`
-- [ ] 简单意图可走规则或小模型
+- [ ] `resolveLlmConfig(appConfig, db, scene)`（见 4.6 默认表）
+- [ ] `scene.chat` / `scene.playback` → **chat**；`scene.scheduler` → **cursor**（可 prefs 覆盖）
+- [ ] **降级链**：cursor 失败/超时 → chat 再试 1 次（`prefs.llm.cursor_fallback_chat`，默认 true）→ 4.5 规则兜底
+- [ ] 简单意图可走规则或小模型（router 不调 LLM）
 
-#### Step 18 — Codex CLI 模式
+#### Step 18 — Codex CLI 模式（独立于 Cursor SDK）
 
-- [ ] `LLM_MODE=cli` + `child_process`
-- [ ] 仅 `dev` 场景默认 CLI
+- [ ] `LLM_MODE=cli` + `child_process`（**不是** `@cursor/sdk`）
+- [ ] 仅 `dev` 场景默认 CLI；Scheduler **硬编码** `LLM_MODE=api`
 
 #### Step 19 — 飞书 + typed tools
 
 - [ ] `packages/tools`：feishu、weather、netease
 - [ ] tool 结果经 context-compress 进 Context
+- [ ] （可选）Cursor **自定义工具** / MCP：`search_tracks`、`get_play_log` 接 Hub 内部 API
 
 #### Step 20 — UPnP + 可选 agentmemory（按需）
 
 - [ ] DLNA 外放音箱
-- [ ] 与 Cursor/Codex 共享 `taste.md`（可选）
+- [ ] Cursor Agent 与 Hub 共享 `data/taste.md` 等语料（可选）
 
 ---
 
@@ -797,6 +1038,8 @@ flowchart LR
 | `music-provider` | mock 网易云响应：搜索、歌单、`song/url` 空/付费/可播分支 | P0 |
 | `track-pool` | upsert 去重、`available` 标记、`pickCandidates` 粗筛规则 | P0 |
 | `llm-runner` | Zod 解析合法/非法 JSON、`id ∈ 候选子集` 校验、重试 | P0 |
+| `llm-adapter/cursor` | mock Agent `result` → `extract-json` → 合法 ClaudioOutput | P1 |
+| `llm-router` | scene 默认 backend、cursor→chat fallback | P1 |
 | 降级兜底（4.5） | LLM 失败 / id 越界 / 不可播 / 池空 四条路径都能补位 | P0 |
 | **play_log 语义** | 入队不写、播放开始才写；SKIP 标 skipped | P0 |
 | `context-compress` | 压缩后 token 在预算内、关键字段不丢、CJK 不乱 | P1 |
@@ -856,14 +1099,13 @@ tmusic/
 │   │   │   ├── pool/           # 候选池管理
 │   │   │   └── index.ts        # 统一接口
 │   │   └── tests/
-│   ├── llm-adapter/            # LLM 适配层
+│   ├── llm-adapter/            # LLM 适配层（双 Backend）
 │   │   ├── src/
-│   │   │   ├── providers/      # 模型提供商
-│   │   │   │   ├── deepseek/
-│   │   │   │   ├── doubao/
-│   │   │   │   └── mimo/
-│   │   │   ├── router/         # 模型路由
-│   │   │   ├── validator/      # 输出校验
+│   │   │   ├── complete.ts     # chat | cursor 路由
+│   │   │   ├── router/         # resolve-config、scene 路由
+│   │   │   ├── providers/
+│   │   │   │   ├── chat/       # openai-compatible（deepseek/豆包/mimo）
+│   │   │   │   └── cursor/     # sdk-provider、rest-provider、extract-json
 │   │   │   └── index.ts
 │   │   └── tests/
 │   ├── context-engine/         # Context 组装引擎
@@ -946,47 +1188,68 @@ export interface TrackPoolManager {
 #### 18.2.2 LLM 适配层（`packages/llm-adapter`）
 
 ```typescript
-// packages/llm-adapter/src/index.ts
+// packages/llm-adapter/src/types.ts
+export type LLMBackend = 'chat' | 'cursor';
+
+export interface UnifiedLLMConfig {
+  backend: LLMBackend;
+  provider: string;
+  model: string;
+  apiKey: string;
+  baseUrl?: string;           // chat
+  cursor?: {
+    runtime: 'local' | 'cloud';
+    transport: 'sdk' | 'rest';
+    timeoutMs: number;
+    blockTools: boolean;
+  };
+}
+
+export interface LLMCompleteResult {
+  raw: string;
+  promptTokens: number;
+  completionTokens: number;
+  backend: LLMBackend;
+  runId?: string;
+  agentId?: string;
+}
+
+// packages/llm-adapter/src/complete.ts
+export async function complete(
+  config: UnifiedLLMConfig,
+  messages: ChatMessage[],
+  sessionStore?: CursorSessionStore,
+): Promise<LLMCompleteResult>;
+
+// packages/llm-adapter/src/index.ts（上层仍暴露）
 export interface LLMAdapter {
-  // 核心调用
   complete(request: LLMRequest): Promise<LLMResponse>;
-
-  // 模型路由
-  route(scene: Scene, context: Context): ModelConfig;
-
-  // 输出校验
+  route(scene: Scene, context: Context): UnifiedLLMConfig;
   validateOutput(raw: string, schema: ZodSchema): ValidationResult;
-
-  // 成本追踪
   trackUsage(usage: UsageMetrics): void;
 }
 
-// 模型路由器
 export interface ModelRouter {
-  // 按场景选模型
-  selectModel(scene: Scene): ModelConfig;
-
-  // 降级策略
-  fallback(error: LLMError): ModelConfig;
+  selectModel(scene: Scene): UnifiedLLMConfig;
+  fallback(error: LLMError, current: UnifiedLLMConfig): UnifiedLLMConfig;
+  // cursor 失败 → chat；chat 失败 → 抛出让 4.5 规则兜底
 }
 
-// 输出校验器
-export interface OutputValidator {
-  // 校验 JSON 结构
-  validateSchema(raw: string): ClaudioOutput;
-
-  // 校验 ID 属于候选池
-  validateTrackIds(ids: string[], pool: Track[]): boolean;
-
-  // 降级处理
-  fallbackSelect(pool: Track[], criteria: FilterCriteria): Track[];
+export interface CursorSessionStore {
+  getAgentId(): string | null;
+  setAgentId(id: string): void;
+  clearAgentId(): void;
 }
 ```
 
 **设计要点**：
-- **场景路由**：`chat`、`scheduler`、`router` 不同场景用不同模型
-- **防幻觉核心**：Zod 校验 + ID 白名单 + 降级兜底
-- **成本埋点**：每次调用记录 token 使用和成本
+
+- **双 Backend、统一出口**：Hub 只调 `complete()` + `parseClaudioOutput` / `validatePlayIds`
+- **chat**：OpenAI `chat/completions` + `response_format: json_object`
+- **cursor**：Cursor 对话式 Agent API — `prompt`/`send` → `result` → `extractJson` → **同一校验链**（不是改代码专用接口）
+- **场景路由**：默认见 4.6；prefs 可 override 任意 scene 的 backend
+- **降级**：cursor → chat → 规则（4.5）；Codex CLI 为第三条路径（Step 18，≠ SDK）
+- **成本埋点**：`usage_log.backend` + cursor 的 `run_id` / `agent_id`
 
 #### 18.2.3 Context 组装引擎（`packages/context-engine`）
 
@@ -1476,7 +1739,8 @@ export function normalizeMessages(raw: ChatMessage[], provider: string): ChatMes
 | C.7 | 缺少冷启动 on-demand sync | Step 4 / 4.4 已补 |
 | C.8 | 部署仅 localhost，手机 PWA 不可达 | 第八节补 LAN/Tailscale/HTTPS |
 | C.9 | Memory Tree 摘要是否用 LLM 未定义 | **Phase 2 默认规则统计**（时段/风格/跳过率）；LLM 摘要可选 |
-| C.10 | Scheduler 误用 Codex CLI | Scheduler **硬编码 API 模式**；CLI 仅 dev 场景 |
+| C.10 | Scheduler 误用 Codex CLI | Scheduler **硬编码 `LLM_MODE=api`**；CLI 仅 dev；Scheduler 可用 **`LLM_BACKEND=cursor`**（SDK/REST），仍禁止 CLI |
+| C.11 | 混淆 Cursor「Agent API」与 OpenAI `chat/completions` | 二者**都是 API**；adapter 层分别实现，上层 `complete()` 对齐（§4.2.0）；勿写成「cursor 不能接 Claudio」 |
 
 ---
 
@@ -1487,7 +1751,7 @@ export function normalizeMessages(raw: ChatMessage[], provider: string): ChatMes
 ### D.1 当前状态摘要
 
 - **已有**：monorepo、Hub、PWA、`music-provider`、`track-pool`、`llm-adapter`、`PlaybackCoordinator`、`normalizeMessages`、`validatePlayIds`、`compressForLLM`、`usage_log`、302 `/api/stream`、pool 内 id 校验等。
-- **未做（符合 Phase 2/3）**：`WS /stream`、TTS、scheduler、memory-tree、sync-worker、多模型 Settings 面板。
+- **未做（符合 Phase 2/3）**：`WS /stream`、TTS、scheduler、memory-tree、sync-worker、**双 Backend llm-adapter（chat + cursor）**、多模型 Settings 面板。
 
 ### D.2 P0 — 必须先修
 
@@ -1517,6 +1781,7 @@ export function normalizeMessages(raw: ChatMessage[], provider: string): ChatMes
 1. **P0**：play_log 时机 → stream ticket → chat schema  
 2. **P1**：messages 进 Context → Player 双轨/MediaSession → `.env.example` + dev 脚本  
 3. **Phase 2**：WebSocket → TTS → scheduler  
-4. **测试**：P0/P1 自动化覆盖  
+4. **Phase 3**：双 Backend llm-adapter（Step 16～17）→ Codex CLI（Step 18）  
+5. **测试**：P0/P1 自动化覆盖  
 
-*最后更新：合并方案审查 + 实现审查，与正文 Step/B 节交叉引用。*
+*最后更新：合并方案审查 + 实现审查 + 双 Backend LLM（OpenAI Chat API + Cursor 对话式 Agent API），与正文 §4.2.0 / §4.6 / Step 16 交叉引用。*
