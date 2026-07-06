@@ -10,25 +10,26 @@ cp .env.example .env   # 填写 LLM_API_KEY
 docker compose up -d   # music-api :3001
 
 # 终端 1
-pnpm --filter hub dev
+pnpm --filter server dev
 
 # 终端 2
-pnpm --filter pwa dev
+pnpm --filter web dev
 ```
 
-1. 浏览器打开 `http://127.0.0.1:5173/settings`，填入 Hub 启动日志里的 `LOCAL_TOKEN`
-2. 扫码登录网易云 API：`http://127.0.0.1:3001/qrlogin`（见 NeteaseCloudMusicApi 文档）
-3. 同步歌单：`curl -X POST http://127.0.0.1:3000/api/playlists/sync -H "X-Local-Token: YOUR_TOKEN"`
-4. 打开 Player，点击「开始收听」，聊天换歌
+1. **启动 Server**（`pnpm --filter server dev`）后，把 `.env` 里的 `LOCAL_TOKEN` 填进 Web 设置页  
+2. **在 Web 设置页**点击「扫码登录」（不要只用 qrlogin.html——cookie 会留在浏览器，Server 读不到）  
+3. 登录成功后点击 **「同步歌单」**  
+4. 回到 Player 点击「开始收听」
 
 ## 结构
 
-- `apps/hub` — Fastify BFF，播放状态单一真相源
-- `apps/pwa` — Vue 3 PWA
+- `apps/server` — Fastify BFF（后端），播放状态单一真相源
+- `apps/web` — Vue 3 PWA（前端）
 - `packages/shared` — 类型与 Zod
+- `packages/client-core` — 前端共享 Hub 客户端 / Pinia store
 - `packages/music-provider` — 网易云
 - `packages/track-pool` — 候选池防幻觉
-- `packages/llm-adapter` — DeepSeek + 消息规范化
+- `packages/llm-adapter` — DeepSeek + Cursor + 消息规范化
 
 ## 测试
 

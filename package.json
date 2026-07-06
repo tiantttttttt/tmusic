@@ -3,12 +3,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "pnpm --parallel --filter hub --filter pwa dev",
-    "dev:hub": "pnpm --filter hub dev",
-    "dev:pwa": "pnpm --filter pwa dev",
+    "dev": "pnpm --parallel --filter server --filter web dev",
+    "dev:server": "pnpm --filter server dev",
+    "dev:web": "pnpm --filter web dev",
     "build": "pnpm -r build",
     "test": "pnpm -r test",
-    "test:p0": "pnpm --filter track-pool --filter llm-adapter --filter music-provider --filter hub test"
+    "test:p0": "pnpm --filter track-pool --filter llm-adapter --filter music-provider --filter server test"
   },
   "engines": {
     "node": ">=20"

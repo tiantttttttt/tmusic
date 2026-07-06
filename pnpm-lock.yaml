@@ -8,7 +8,7 @@ importers:
 
   .: {}
 
-  apps/hub:
+  apps/server:
     dependencies:
       '@claudio/llm-adapter':
         specifier: workspace:*
@@ -22,6 +22,9 @@ importers:
       '@claudio/track-pool':
         specifier: workspace:*
         version: link:../../packages/track-pool
+      '@fastify/cors':
+        specifier: ^11.2.0
+        version: 11.2.0
       '@fastify/static':
         specifier: ^8.0.4
         version: 8.3.0
@@ -57,8 +60,11 @@ importers:
         specifier: ^2.1.8
         version: 2.1.9(@types/node@22.19.21)(terser@5.48.0)
 
-  apps/pwa:
+  apps/web:
     dependencies:
+      '@claudio/client-core':
+        specifier: workspace:*
+        version: link:../../packages/client-core
       '@claudio/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -100,12 +106,34 @@ importers:
         specifier: ^2.2.0
         version: 2.2.12(typescript@5.9.3)
 
+  packages/client-core:
+    dependencies:
+      '@claudio/shared':
+        specifier: workspace:*
+        version: link:../shared
+    devDependencies:
+      pinia:
+        specifier: ^2.3.0
+        version: 2.3.1(typescript@5.9.3)(vue@3.5.38(typescript@5.9.3))
+      typescript:
+        specifier: ^5.7.2
+        version: 5.9.3
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.9(@types/node@22.19.21)(terser@5.48.0)
+      vue:
+        specifier: ^3.5.13
+        version: 3.5.38(typescript@5.9.3)
+
   packages/llm-adapter:
     dependencies:
       '@claudio/shared':
         specifier: workspace:*
         version: link:../shared
     devDependencies:
+      '@types/node':
+        specifier: ^22.10.5
+        version: 22.19.21
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
@@ -1129,6 +1157,9 @@ packages:
 
   '@fastify/ajv-compiler@4.0.5':
     resolution: {integrity: sha512-KoWKW+MhvfTRWL4qrhUwAAZoaChluo0m0vbiJlGMt2GXvL4LVPQEjt8kSpHI3IBq5Rez8fg+XeH3cneztq+C7A==}
+
+  '@fastify/cors@11.2.0':
+    resolution: {integrity: sha512-LbLHBuSAdGdSFZYTLVA3+Ch2t+sA6nq3Ejc6XLAKiQ6ViS2qFnvicpj0htsx03FyYeLs04HfRNBsz/a8SvbcUw==}
 
   '@fastify/error@4.2.0':
     resolution: {integrity: sha512-RSo3sVDXfHskiBZKBPRgnQTtIqpi/7zhJOEmAxCiBcM7d0uwdGdxLlsCaLzGs8v8NnxIRlfG0N51p5yFaOentQ==}
@@ -4052,6 +4083,11 @@ snapshots:
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
       fast-uri: 3.1.2
+
+  '@fastify/cors@11.2.0':
+    dependencies:
+      fastify-plugin: 5.1.0
+      toad-cache: 3.7.1
 
   '@fastify/error@4.2.0': {}
 
