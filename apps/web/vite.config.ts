@@ -10,8 +10,8 @@ export default defineConfig({
       manifest: {
         name: 'Claudio',
         short_name: 'Claudio',
-        theme_color: '#0f0f12',
-        background_color: '#0f0f12',
+        theme_color: '#ffffff',
+        background_color: '#ffffff',
         display: 'standalone',
         start_url: '/',
       },
